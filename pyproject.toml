@@ -1,0 +1,18 @@
+[project]
+name = "khonliang-dispatcher-lib"
+version = "0.1.0"
+description = "Client shim library for khonliang-dispatcher — blocking run(...).result() with deadline-aware informed retry"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.28",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+include = ["dispatcher_lib*"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"

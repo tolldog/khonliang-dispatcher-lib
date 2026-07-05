@@ -1,0 +1,331 @@
+"""Tests for DispatcherClient.
+
+Uses httpx.MockTransport (same approach as dispatcher's own
+test_tabby_adapter.py/test_ollama_adapter.py) rather than a live
+server -- v0's scope is entirely request-shape / retry-policy /
+exception-mapping, which a mock transport covers without needing a
+mock HTTP server (matches khonliang-bus-lib's unreachable-URL
+precedent, adapted since here the wire behavior itself is under test).
+"""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from dispatcher_lib import (
+    Busy,
+    Cancelled,
+    ChatTask,
+    DeadlineExceeded,
+    DispatcherClient,
+    ModelUnavailable,
+    TaskInvalid,
+)
+
+
+def _patched_client(handler, **kwargs) -> DispatcherClient:
+    client = DispatcherClient("http://test:8790", "test-caller", **kwargs)
+    transport = httpx.MockTransport(handler)
+    client._http = httpx.Client(transport=transport)
+    return client
+
+
+def _success_envelope(**overrides) -> dict:
+    envelope = {
+        "job_id": "brk_test",
+        "engine": "ollama",
+        "engine_instance": "ollama@localhost:11434",
+        "queue_wait_ms": 5,
+        "engine_ms": 100,
+        "total_ms": 105,
+        "result": {
+            "text": "hi",
+            "tokens_in": 3,
+            "tokens_out": 1,
+            "stop_reason": "stop",
+            "raw": {},
+        },
+    }
+    envelope.update(overrides)
+    return envelope
+
+
+def test_construction_requires_base_url_and_caller() -> None:
+    with pytest.raises(ValueError):
+        DispatcherClient("", "caller")
+    with pytest.raises(ValueError):
+        DispatcherClient("http://x", "")
+
+
+def test_run_success_returns_chat_result() -> None:
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        captured["json"] = json.loads(request.content)
+        return httpx.Response(200, json=_success_envelope())
+
+    client = _patched_client(handler)
+    result = client.run(
+        model="m", task=ChatTask(messages=[{"role": "user", "content": "hi"}]),
+    ).result()
+
+    assert result.text == "hi"
+    assert result.job_id == "brk_test"
+    assert result.tokens_out == 1
+    assert captured["json"]["model"] == "m"
+    assert captured["json"]["messages"] == [{"role": "user", "content": "hi"}]
+    assert captured["json"]["prompt"] is None
+    assert captured["json"]["mode"] == "sync"
+
+
+def test_task_invalid_raises_immediately_no_retry() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(
+            400,
+            json={"error": {"code": "dispatcher.bad_request", "message": "bad", "details": {}}},
+        )
+
+    client = _patched_client(handler)
+    handle = client.run(model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]))
+    with pytest.raises(TaskInvalid):
+        handle.result()
+    assert len(calls) == 1
+
+
+def test_cancelled_raises_and_does_not_retry() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(
+            409,
+            json={"error": {"code": "dispatcher.cancelled", "message": "cancelled", "details": {}}},
+        )
+
+    client = _patched_client(handler)
+    with pytest.raises(Cancelled):
+        client.run(
+            model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        ).result()
+    assert len(calls) == 1
+
+
+def test_permanent_unavailable_raises_model_unavailable_no_retry() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(
+            503,
+            json={
+                "error": {
+                    "code": "dispatcher.unavailable",
+                    "message": "no engine serves this model",
+                    "details": {},
+                }
+            },
+        )
+
+    client = _patched_client(handler)
+    with pytest.raises(ModelUnavailable):
+        client.run(
+            model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        ).result()
+    assert len(calls) == 1
+
+
+def test_post_dispatch_timeout_raises_deadline_exceeded_no_retry() -> None:
+    """job_id present -> the engine call was actually made; never
+    auto-retry (would risk a double dispatch)."""
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(
+            408,
+            json={
+                "error": {
+                    "code": "dispatcher.timeout",
+                    "message": "engine call exceeded caller_timeout_s",
+                    "details": {
+                        "job_id": "brk_x", "engine": "ollama",
+                        "cancelled_engine_side": False,
+                    },
+                }
+            },
+        )
+
+    client = _patched_client(handler)
+    with pytest.raises(DeadlineExceeded) as exc_info:
+        client.run(
+            model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        ).result()
+    assert len(calls) == 1
+    assert exc_info.value.details["job_id"] == "brk_x"
+
+
+def test_pre_dispatch_wait_timeout_raises_deadline_exceeded() -> None:
+    """No job_id -> pre-dispatch admission wait; still not retried,
+    since the caller's own timeout_s already elapsed."""
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(
+            408,
+            json={
+                "error": {
+                    "code": "dispatcher.timeout",
+                    "message": "waited for an engine slot until timeout",
+                    "details": {"wait_stage": "engine_slot"},
+                }
+            },
+        )
+
+    client = _patched_client(handler)
+    with pytest.raises(DeadlineExceeded):
+        client.run(
+            model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        ).result()
+    assert len(calls) == 1
+
+
+def test_engine_error_502_raises_deadline_exceeded_no_retry() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(
+            502,
+            json={
+                "error": {
+                    "code": "dispatcher.engine_error",
+                    "message": "boom",
+                    "details": {"job_id": "brk_y", "engine": "ollama"},
+                }
+            },
+        )
+
+    client = _patched_client(handler)
+    with pytest.raises(DeadlineExceeded):
+        client.run(
+            model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        ).result()
+    assert len(calls) == 1
+
+
+def test_backpressure_retries_then_succeeds() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "code": "dispatcher.backpressure",
+                        "message": "shed",
+                        "details": {"retry_after_s": 0.01},
+                    }
+                },
+            )
+        return httpx.Response(200, json=_success_envelope())
+
+    client = _patched_client(handler)
+    result = client.run(
+        model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        deadline_s=5,
+    ).result()
+    assert len(calls) == 2
+    assert result.job_id == "brk_test"
+
+
+def test_retry_reduces_subsequent_timeout_s() -> None:
+    bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        bodies.append(json.loads(request.content))
+        if len(bodies) == 1:
+            return httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "code": "dispatcher.backpressure",
+                        "message": "shed",
+                        "details": {"retry_after_s": 0.05},
+                    }
+                },
+            )
+        return httpx.Response(200, json=_success_envelope())
+
+    client = _patched_client(handler)
+    client.run(
+        model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        deadline_s=2,
+    ).result()
+    assert bodies[1]["timeout_s"] < bodies[0]["timeout_s"]
+
+
+def test_deadline_exhausted_waiting_for_retry_raises_busy() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(
+            503,
+            json={
+                "error": {
+                    "code": "dispatcher.queue_full",
+                    "message": "full",
+                    "details": {"retry_after_s": 30.0},
+                }
+            },
+        )
+
+    client = _patched_client(handler)
+    with pytest.raises(Busy):
+        client.run(
+            model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+            deadline_s=1,
+        ).result()
+    assert len(calls) == 1
+
+
+def test_transport_error_retries_then_succeeds() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            raise httpx.ConnectError("refused", request=request)
+        return httpx.Response(200, json=_success_envelope())
+
+    client = _patched_client(handler)
+    result = client.run(
+        model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        deadline_s=5,
+    ).result()
+    assert len(calls) == 2
+    assert result.job_id == "brk_test"
+
+
+def test_run_never_raises_synchronously_errors_are_on_handle() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"error": {"code": "dispatcher.bad_request", "message": "bad", "details": {}}},
+        )
+
+    client = _patched_client(handler)
+    handle = client.run(model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]))
+    with pytest.raises(TaskInvalid):
+        handle.result()
