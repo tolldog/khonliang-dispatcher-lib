@@ -329,3 +329,135 @@ def test_run_never_raises_synchronously_errors_are_on_handle() -> None:
     handle = client.run(model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]))
     with pytest.raises(TaskInvalid):
         handle.result()
+
+
+# ----- fr_dispatcher_94a483f6: skill= support -----
+
+
+def test_run_with_skill_sends_skill_field_and_no_model() -> None:
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        captured["json"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json=_success_envelope(model="review-hot-tier-model", skill_requested="review_diff"),
+        )
+
+    client = _patched_client(handler)
+    result = client.run(
+        skill="review_diff",
+        task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+    ).result()
+
+    assert captured["json"]["skill"] == "review_diff"
+    assert captured["json"]["model"] is None
+    assert result.skill_requested == "review_diff"
+    assert result.envelope["model"] == "review-hot-tier-model"
+
+
+def test_run_with_model_sends_null_skill() -> None:
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        captured["json"] = json.loads(request.content)
+        return httpx.Response(200, json=_success_envelope())
+
+    client = _patched_client(handler)
+    result = client.run(
+        model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+    ).result()
+
+    assert captured["json"]["model"] == "m"
+    assert captured["json"]["skill"] is None
+    assert result.skill_requested is None
+
+
+def test_run_with_neither_model_nor_skill_raises_task_invalid_no_network() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(200, json=_success_envelope())
+
+    client = _patched_client(handler)
+    with pytest.raises(TaskInvalid):
+        client.run(
+            task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        ).result()
+    assert len(calls) == 0
+
+
+def test_run_with_both_model_and_skill_raises_task_invalid_no_network() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(200, json=_success_envelope())
+
+    client = _patched_client(handler)
+    with pytest.raises(TaskInvalid):
+        client.run(
+            model="m", skill="review_diff",
+            task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        ).result()
+    assert len(calls) == 0
+
+
+def test_run_with_empty_string_model_raises_task_invalid_no_network() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(200, json=_success_envelope())
+
+    client = _patched_client(handler)
+    with pytest.raises(TaskInvalid):
+        client.run(
+            model="", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        ).result()
+    assert len(calls) == 0
+
+
+def test_run_with_empty_string_skill_raises_task_invalid_no_network() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(200, json=_success_envelope())
+
+    client = _patched_client(handler)
+    with pytest.raises(TaskInvalid):
+        client.run(
+            skill="", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        ).result()
+    assert len(calls) == 0
+
+
+def test_run_unknown_skill_maps_to_task_invalid() -> None:
+    """Server-side unknown skill is a 400 dispatcher.bad_request --
+    the existing retry loop already treats that as non-retryable
+    TaskInvalid, no new mapping needed."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": "dispatcher.bad_request",
+                    "message": "unknown skill 'no_such_skill'",
+                    "details": {},
+                }
+            },
+        )
+
+    client = _patched_client(handler)
+    with pytest.raises(TaskInvalid):
+        client.run(
+            skill="no_such_skill",
+            task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        ).result()

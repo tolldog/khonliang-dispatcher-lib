@@ -79,6 +79,11 @@ class ChatResult:
     engine_ms: int
     total_ms: int
     envelope: dict[str, Any]
+    # fr_dispatcher_94a483f6 (dispatcher-side): the skill= the caller
+    # submitted, if it used the resolver; None for an ordinary
+    # model=-based call. `model` above always reports the resolved
+    # value regardless of which field was used.
+    skill_requested: Optional[str] = None
 
 
 class Handle:
@@ -135,7 +140,8 @@ class DispatcherClient:
     def run(
         self,
         *,
-        model: str,
+        model: Optional[str] = None,
+        skill: Optional[str] = None,
         task: Task,
         urgency: str = "interactive",
         deadline_s: float = 60.0,
@@ -146,10 +152,20 @@ class DispatcherClient:
         """Submit a task and hold ``deadline_s`` across pre-dispatch
         retries. Blocks for up to ``deadline_s`` wall-clock seconds.
         Never raises -- failures are captured on the returned Handle
-        so ``result()`` is the single place callers need to guard."""
+        so ``result()`` is the single place callers need to guard.
+
+        ``model``/``skill`` are a mutually-exclusive one-of, mirroring
+        the dispatcher's own ``parse_model_or_skill`` contract
+        (fr_dispatcher_94a483f6): exactly one is required. Rejected
+        client-side, before any network call, as ``TaskInvalid`` when
+        both or neither are given, or when either is present but an
+        empty string (an explicit ``None`` on the unused side is NOT
+        an error -- same one-of convention the dispatcher itself uses
+        for prompt/messages and model/skill)."""
         try:
+            _validate_model_or_skill(model, skill)
             outcome = self._run_with_retry(
-                model=model, task=task, urgency=urgency,
+                model=model, skill=skill, task=task, urgency=urgency,
                 deadline_s=deadline_s, queue=queue, role=role,
                 metadata=metadata or {},
             )
@@ -160,8 +176,9 @@ class DispatcherClient:
     # ----- internals -----
 
     def _run_with_retry(
-        self, *, model: str, task: Task, urgency: str, deadline_s: float,
-        queue: str, role: str, metadata: dict[str, Any],
+        self, *, model: Optional[str], skill: Optional[str], task: Task,
+        urgency: str, deadline_s: float, queue: str, role: str,
+        metadata: dict[str, Any],
     ) -> ChatResult:
         start = time.monotonic()
         while True:
@@ -174,6 +191,7 @@ class DispatcherClient:
 
             body = {
                 "model": model,
+                "skill": skill,
                 "queue": queue,
                 "caller": self.caller,
                 "expected_duration_class": urgency,
@@ -272,4 +290,30 @@ def _result_from_envelope(envelope: dict[str, Any]) -> ChatResult:
         engine_ms=envelope.get("engine_ms", 0),
         total_ms=envelope.get("total_ms", 0),
         envelope=envelope,
+        # fr_dispatcher_94a483f6: top-level on the dispatcher's own
+        # envelope (not nested under "intent") specifically so it
+        # survives a later GET /v1/jobs/<id> lookup -- see the
+        # dispatcher repo's envelopes.py for why.
+        skill_requested=envelope.get("skill_requested"),
     )
+
+
+def _validate_model_or_skill(model: Optional[str], skill: Optional[str]) -> None:
+    """Client-side mirror of the dispatcher's own
+    ``parse_model_or_skill`` one-of validation -- fails fast before
+    any network call rather than round-tripping an obviously-malformed
+    request. An explicit ``None`` on the unused side alongside a real
+    value on the other is fine (matches the dispatcher's own
+    prompt/messages and model/skill one-of convention); only an
+    explicit empty string, or both/neither present, is rejected."""
+    if model is not None and model == "":
+        raise TaskInvalid("model must be a non-empty string if present")
+    if skill is not None and skill == "":
+        raise TaskInvalid("skill must be a non-empty string if present")
+    if model is None and skill is None:
+        raise TaskInvalid("must provide either model or skill")
+    if model is not None and skill is not None:
+        raise TaskInvalid(
+            "must provide either model or skill, not both -- they "
+            "are mutually exclusive"
+        )
