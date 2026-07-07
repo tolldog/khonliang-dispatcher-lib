@@ -298,17 +298,33 @@ def _result_from_envelope(envelope: dict[str, Any]) -> ChatResult:
     )
 
 
-def _validate_model_or_skill(model: Optional[str], skill: Optional[str]) -> None:
+def _validate_model_or_skill(model: Any, skill: Any) -> None:
     """Client-side mirror of the dispatcher's own
     ``parse_model_or_skill`` one-of validation -- fails fast before
     any network call rather than round-tripping an obviously-malformed
     request. An explicit ``None`` on the unused side alongside a real
     value on the other is fine (matches the dispatcher's own
-    prompt/messages and model/skill one-of convention); only an
-    explicit empty string, or both/neither present, is rejected."""
-    if model is not None and model == "":
+    prompt/messages and model/skill one-of convention); only a
+    non-string type, an explicit empty string, or both/neither
+    present, is rejected.
+
+    Typed ``Any`` (not ``Optional[str]``) deliberately -- Python type
+    hints aren't enforced at runtime, and a caller passing
+    ``skill=123`` needs the SAME fast-fail-before-network treatment
+    as any other malformed input (codex review finding: the type
+    check was missing even though the docstring already claimed to
+    mirror the dispatcher's validation, which does check type)."""
+    if model is not None and not isinstance(model, str):
+        raise TaskInvalid(
+            f"model must be a string; got {type(model).__name__}"
+        )
+    if skill is not None and not isinstance(skill, str):
+        raise TaskInvalid(
+            f"skill must be a string; got {type(skill).__name__}"
+        )
+    if model == "":
         raise TaskInvalid("model must be a non-empty string if present")
-    if skill is not None and skill == "":
+    if skill == "":
         raise TaskInvalid("skill must be a non-empty string if present")
     if model is None and skill is None:
         raise TaskInvalid("must provide either model or skill")

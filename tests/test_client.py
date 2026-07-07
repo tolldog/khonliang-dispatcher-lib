@@ -461,3 +461,33 @@ def test_run_unknown_skill_maps_to_task_invalid() -> None:
             skill="no_such_skill",
             task=ChatTask(messages=[{"role": "user", "content": "x"}]),
         ).result()
+
+
+def test_run_with_non_string_model_raises_task_invalid_no_network() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(200, json=_success_envelope())
+
+    client = _patched_client(handler)
+    with pytest.raises(TaskInvalid):
+        client.run(
+            model=123, task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        ).result()
+    assert len(calls) == 0
+
+
+def test_run_with_non_string_skill_raises_task_invalid_no_network() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(200, json=_success_envelope())
+
+    client = _patched_client(handler)
+    with pytest.raises(TaskInvalid):
+        client.run(
+            skill=123, task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        ).result()
+    assert len(calls) == 0
