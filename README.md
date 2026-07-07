@@ -27,6 +27,21 @@ result = client.run(
 print(result.text)
 ```
 
+Or, if the dispatcher has a `skill_policy.yaml` configured
+(fr_dispatcher_94a483f6), ask by skill instead of naming a model
+directly — `model`/`skill` are mutually exclusive, exactly one
+required:
+
+```python
+result = client.run(
+    skill="review_diff",
+    task=ChatTask(messages=[{"role": "user", "content": "..."}]),
+    deadline_s=300,
+).result()
+print(result.envelope["model"])   # the model the skill resolved to
+print(result.skill_requested)     # "review_diff"
+```
+
 `result()` raises one of `Busy`, `DeadlineExceeded`, `ModelUnavailable`,
 `TaskInvalid`, or `Cancelled` (see `dispatcher_lib.exceptions`) instead
 of an HTTP status code — callers branch on failure *kind*, not on
