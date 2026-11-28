@@ -1,10 +1,11 @@
 # khonliang-dispatcher-lib
 
 Client shim library for `khonliang-dispatcher` (MS-GPU-GATEWAY PR4,
-v0). Gives callers a `run(...).result()` call that holds a single
-caller-supplied deadline through queueing, backpressure, and VRAM
+v0). Gives callers a `run(...).result()` call with a single
+dispatch and retry budget through queueing, backpressure, and VRAM
 admission waits — instead of each caller hand-rolling its own
 HTTP-plus-retry loop against `POST /v1/submit`.
+The HTTP client has a separate per-operation timeout.
 
 ## Install
 
@@ -42,24 +43,25 @@ print(result.envelope["model"])   # the model the skill resolved to
 print(result.skill_requested)     # "review_diff"
 ```
 
-`result()` raises one of `Busy`, `DeadlineExceeded`, `ModelUnavailable`,
-`TaskInvalid`, or `Cancelled` (see `dispatcher_lib.exceptions`) instead
-of an HTTP status code — callers branch on failure *kind*, not on
-parsing the dispatcher's wire contract themselves.
+`result()` raises a typed `DispatcherError` rather than an HTTP
+status code. See `dispatcher_lib.exceptions` for the failure types,
+including `AmbiguousOutcome` when a request may have run but no
+response arrived. Do not automatically resubmit in that case.
 
 ## v0 scope
 
-Blocking-only: no background thread, no status-stream callback, no
-deferred `submit()`/`result(job_id)`. Retries are informed —
-only failures the dispatcher's own error envelope marks as
-pre-dispatch (the engine adapter was never called) are retried
-automatically; anything that reached the engine is surfaced to the
-caller rather than silently retried, since a retry there could
-double-dispatch. See the dispatcher repo's
-`docs/MS-GPU-GATEWAY-DRAFT.md` for the full milestone context, and its
-PR4 plan for why deferred mode / idempotency keys are out of scope
-for v0 (they need a companion dispatcher-side change that doesn't
-exist yet).
+Blocking-only: no background thread, status-stream callback, or
+deferred `submit()`/`result(job_id)`. The client retries connection
+failures and retryable server responses that confirm the engine was
+not called. It does not retry after a transport failure that may have
+occurred after sending the request.
+
+Each `run()` generates its own `metadata.idempotency_key` and reuses
+it for safe retries. The dispatcher claims that key only after
+admission; a replay can race the original request and dispatch twice
+if it arrives before the claim. A cached outcome can also expire.
+The key is available in `AmbiguousOutcome.details` for correlation,
+not as a guarantee that replay is safe.
 
 ## What belongs here / what doesn't
 

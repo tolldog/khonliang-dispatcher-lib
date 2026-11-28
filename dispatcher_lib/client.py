@@ -2,19 +2,11 @@
 
 Gives callers a run(...).result() call that holds a single caller
 deadline through pre-dispatch queueing/backpressure/VRAM-wait,
-retrying only the failures the dispatcher's own wire contract marks
-as safe to retry (see envelopes.py in the dispatcher repo -- a
-pre-dispatch failure's error envelope never carries job_id/engine;
-a post-dispatch one always does). Retry policy lives here, not in
-call sites -- a consumer hand-rolling its own retry loop means this
-shim failed its contract.
-
-v0 is blocking-only: no background thread, no status-stream
-callback, no deferred submit()/result(job_id). Those need either
-real usage data (reviewer onboarding, a separate PR) or a companion
-dispatcher-side change (mode: async, idempotency keys) that doesn't
-exist in the wire contract yet -- see the PR4 plan for the full
-rationale.
+retrying only connect failures and server-confirmed pre-dispatch
+failures. A transport failure after the request may have been sent
+is surfaced without replay: the server's idempotency claim starts at
+admission, not receipt. The client is blocking-only; it does not
+submit jobs in the background or poll for results.
 """
 
 from __future__ import annotations
@@ -23,10 +15,12 @@ import logging
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
+from uuid import uuid4
 
 import httpx
 
 from dispatcher_lib.exceptions import (
+    AmbiguousOutcome,
     Busy,
     Cancelled,
     DeadlineExceeded,
@@ -149,10 +143,13 @@ class DispatcherClient:
         role: str = "",
         metadata: Optional[dict[str, Any]] = None,
     ) -> Handle:
-        """Submit a task and hold ``deadline_s`` across pre-dispatch
-        retries. Blocks for up to ``deadline_s`` wall-clock seconds.
-        Never raises -- failures are captured on the returned Handle
-        so ``result()`` is the single place callers need to guard.
+        """Submit a task with ``deadline_s`` for dispatch and retries.
+        The HTTP client has a separate per-operation timeout.
+        Typed failures are captured on the returned Handle so
+        ``result()`` is the single place callers need to guard.
+
+        The client owns ``metadata.idempotency_key``: it generates a
+        fresh key for each run and reuses it across safe retries.
 
         ``model``/``skill`` are a mutually-exclusive one-of, mirroring
         the dispatcher's own ``parse_model_or_skill`` contract
@@ -181,6 +178,7 @@ class DispatcherClient:
         metadata: dict[str, Any],
     ) -> ChatResult:
         start = time.monotonic()
+        submit_metadata = {"role": role, **metadata, "idempotency_key": uuid4().hex}
         while True:
             remaining = deadline_s - (time.monotonic() - start)
             if remaining < _MIN_ATTEMPT_TIMEOUT_S:
@@ -197,31 +195,41 @@ class DispatcherClient:
                 "expected_duration_class": urgency,
                 "timeout_s": remaining,
                 "mode": "sync",
-                "metadata": {"role": role, **metadata},
+                "metadata": submit_metadata,
                 **task_to_submit_fields(task),
             }
 
             try:
                 resp = self._http.post(f"{self.base_url}/v1/submit", json=body)
-            except httpx.TransportError as exc:
-                # Never left the client -- always safe to retry.
-                logger.warning("dispatcher unreachable, will retry: %s", exc)
-                sleep_s = min(_CONNECT_RETRY_BACKOFF_S, max(0.0, remaining))
-                if sleep_s <= 0:
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                # The HTTP request could not have been sent.
+                remaining = deadline_s - (time.monotonic() - start)
+                if remaining - _CONNECT_RETRY_BACKOFF_S < _MIN_ATTEMPT_TIMEOUT_S:
                     raise DeadlineExceeded(
-                        f"dispatcher unreachable and deadline_s={deadline_s} "
-                        f"exhausted: {exc}"
+                        f"dispatcher unreachable within deadline_s={deadline_s}: {exc}"
                     ) from exc
-                time.sleep(sleep_s)
+                logger.warning("dispatcher unreachable, will retry: %s", exc)
+                time.sleep(_CONNECT_RETRY_BACKOFF_S)
                 continue
+            except httpx.PoolTimeout as exc:
+                raise DeadlineExceeded(
+                    "could not acquire a dispatcher connection"
+                ) from exc
+            except httpx.TransportError as exc:
+                # Do not replay: the server may still be admitting the
+                # original request and not yet have claimed its key.
+                raise AmbiguousOutcome(
+                    f"dispatcher did not return a response; the request may have run: {exc}",
+                    details={"idempotency_key": submit_metadata["idempotency_key"]},
+                ) from exc
 
             if resp.status_code == 200:
                 return _result_from_envelope(resp.json())
 
-            self._handle_error_response(resp, remaining_s=remaining)
-            # _handle_error_response either raises (non-retryable /
-            # exhausted) or returns a sleep duration for a retryable
-            # one -- fall through the loop otherwise.
+            # A server-confirmed pre-dispatch failure can wait and retry.
+            self._handle_error_response(
+                resp, remaining_s=deadline_s - (time.monotonic() - start),
+            )
 
     def _handle_error_response(self, resp: httpx.Response, *, remaining_s: float) -> None:
         try:

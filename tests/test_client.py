@@ -10,10 +10,14 @@ precedent, adapted since here the wire behavior itself is under test).
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
+
 import httpx
 import pytest
 
 from dispatcher_lib import (
+    AmbiguousOutcome,
     Busy,
     Cancelled,
     ChatTask,
@@ -273,6 +277,10 @@ def test_retry_reduces_subsequent_timeout_s() -> None:
         deadline_s=2,
     ).result()
     assert bodies[1]["timeout_s"] < bodies[0]["timeout_s"]
+    assert (
+        bodies[0]["metadata"]["idempotency_key"]
+        == bodies[1]["metadata"]["idempotency_key"]
+    )
 
 
 def test_deadline_exhausted_waiting_for_retry_raises_busy() -> None:
@@ -300,22 +308,110 @@ def test_deadline_exhausted_waiting_for_retry_raises_busy() -> None:
     assert len(calls) == 1
 
 
-def test_transport_error_retries_then_succeeds() -> None:
-    calls = []
+@pytest.mark.parametrize("error_type", [httpx.ConnectError, httpx.ConnectTimeout])
+def test_connect_failure_retries_with_same_key(error_type, monkeypatch) -> None:
+    monkeypatch.setattr("dispatcher_lib.client._CONNECT_RETRY_BACKOFF_S", 0)
+    keys = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        calls.append(1)
-        if len(calls) == 1:
-            raise httpx.ConnectError("refused", request=request)
+        keys.append(json.loads(request.content)["metadata"]["idempotency_key"])
+        if len(keys) == 1:
+            raise error_type("could not connect", request=request)
         return httpx.Response(200, json=_success_envelope())
 
-    client = _patched_client(handler)
-    result = client.run(
-        model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
-        deadline_s=5,
-    ).result()
-    assert len(calls) == 2
-    assert result.job_id == "brk_test"
+    with _patched_client(handler) as client:
+        task = ChatTask(messages=[{"role": "user", "content": "x"}])
+        result = client.run(model="m", task=task, deadline_s=5).result()
+        assert result.job_id == "brk_test"
+        assert len(keys) == 2
+        assert keys[0] == keys[1]
+        assert keys[0]
+
+        client.run(model="m", task=task).result()
+        assert len(keys) == 3
+        assert keys[2] and keys[2] != keys[0]
+
+
+@pytest.mark.parametrize(
+    "error_type", [httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.WriteError],
+)
+def test_uncertain_transport_failure_does_not_resubmit(error_type) -> None:
+    submitted = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        submitted.append(json.loads(request.content))
+        if len(submitted) == 1:
+            raise error_type("lost reply", request=request)
+        # The old retry policy would send a second POST and return this.
+        return httpx.Response(200, json=_success_envelope())
+
+    with _patched_client(handler) as client:
+        handle = client.run(
+            model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+            deadline_s=5,
+        )
+        with pytest.raises(AmbiguousOutcome) as error:
+            handle.result()
+
+    assert len(submitted) == 1
+    key = submitted[0]["metadata"]["idempotency_key"]
+    assert key and error.value.details["idempotency_key"] == key
+    assert isinstance(error.value, DeadlineExceeded)
+    assert isinstance(error.value.__cause__, error_type)
+
+
+def test_pool_timeout_is_not_retried_or_ambiguous() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.PoolTimeout("no connection", request=request)
+
+    with _patched_client(handler) as client, pytest.raises(DeadlineExceeded) as error:
+        client.run(
+            model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+        ).result()
+
+    assert calls == 1
+    assert not isinstance(error.value, AmbiguousOutcome)
+
+
+@pytest.mark.parametrize("connect_failure", [True, False])
+def test_retry_accounts_for_time_spent_in_failed_request(
+    connect_failure, monkeypatch,
+) -> None:
+    clock = 0.0
+    sleeps = []
+    calls = 0
+    monkeypatch.setattr(
+        "dispatcher_lib.client.time",
+        SimpleNamespace(monotonic=lambda: clock, sleep=sleeps.append),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls, clock
+        calls += 1
+        clock += 1.0
+        if connect_failure:
+            raise httpx.ConnectError("refused", request=request)
+        return httpx.Response(
+            429,
+            json={"error": {
+                "code": "dispatcher.backpressure",
+                "details": {"retry_after_s": 1.0},
+            }},
+        )
+
+    with _patched_client(handler) as client:
+        with pytest.raises(DeadlineExceeded if connect_failure else Busy):
+            client.run(
+                model="m", task=ChatTask(messages=[{"role": "user", "content": "x"}]),
+                deadline_s=2,
+            ).result()
+
+    assert calls == 1
+    assert not sleeps
 
 
 def test_run_never_raises_synchronously_errors_are_on_handle() -> None:
