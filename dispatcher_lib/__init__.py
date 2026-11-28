@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from dispatcher_lib.client import ChatResult, DispatcherClient, Handle
 from dispatcher_lib.exceptions import (
+    AmbiguousOutcome,
     Busy,
     Cancelled,
     DeadlineExceeded,
@@ -40,6 +41,7 @@ __all__ = [
     "PromptTask",
     "Task",
     "DispatcherError",
+    "AmbiguousOutcome",
     "Busy",
     "DeadlineExceeded",
     "ModelUnavailable",
