@@ -32,7 +32,18 @@ class DeadlineExceeded(DispatcherError):
     risks a double dispatch, so this is raised instead of retried),
     or pre-dispatch retries ran out the caller's deadline. Check
     ``details.get("cancelled_engine_side")`` and
-    ``details.get("job_id")`` to tell the two cases apart."""
+    ``details.get("job_id")`` for server-confirmed dispatch, and
+    ``AmbiguousOutcome`` when no response confirmed what happened."""
+
+
+class AmbiguousOutcome(DeadlineExceeded):
+    """The client lost the response and cannot confirm whether the job ran.
+
+    Do not automatically resubmit. ``details["idempotency_key"]`` holds
+    the original request's key for correlation. This is a subclass of
+    ``DeadlineExceeded`` so callers already handling a missing result
+    as a terminal failure can keep that handling.
+    """
 
 
 class ModelUnavailable(DispatcherError):
