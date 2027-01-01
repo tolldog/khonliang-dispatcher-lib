@@ -1,4 +1,4 @@
-"""Synchronous client for khonliang-dispatcher's POST /v1/submit.
+"""Clients for khonliang-dispatcher's POST /v1/submit.
 
 Gives callers a run(...).result() call that holds a single caller
 deadline through pre-dispatch queueing/backpressure/VRAM-wait,
@@ -9,7 +9,7 @@ a post-dispatch one always does). Retry policy lives here, not in
 call sites -- a consumer hand-rolling its own retry loop means this
 shim failed its contract.
 
-v0 is blocking-only: no background thread, no status-stream
+Both clients wait for the outcome: no background thread, no status-stream
 callback, no deferred submit()/result(job_id). Those need either
 real usage data (reviewer onboarding, a separate PR) or a companion
 dispatcher-side change (mode: async, idempotency keys) that doesn't
@@ -19,6 +19,7 @@ rationale.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ from dispatcher_lib.exceptions import (
     DeadlineExceeded,
     DispatcherError,
     ModelUnavailable,
+    StageTimeout,
     TaskInvalid,
 )
 from dispatcher_lib.tasks import Task, task_to_submit_fields
@@ -148,6 +150,14 @@ class DispatcherClient:
         queue: str = "default",
         role: str = "",
         metadata: Optional[dict[str, Any]] = None,
+        priority: int | None = None,
+        est_s: float | None = None,
+        select: str | None = None,
+        order: str | None = None,
+        run_limit_s: float | None = None,
+        logical_job_id: str | None = None,
+        allow_offload: bool | None = None,
+        vram_gb: float | None = None,
     ) -> Handle:
         """Submit a task and hold ``deadline_s`` across pre-dispatch
         retries. Blocks for up to ``deadline_s`` wall-clock seconds.
@@ -163,116 +173,217 @@ class DispatcherClient:
         an error -- same one-of convention the dispatcher itself uses
         for prompt/messages and model/skill)."""
         try:
-            _validate_model_or_skill(model, skill)
-            outcome = self._run_with_retry(
+            body = _submit_body(
                 model=model, skill=skill, task=task, urgency=urgency,
-                deadline_s=deadline_s, queue=queue, role=role,
-                metadata=metadata or {},
+                queue=queue, role=role, metadata=metadata, caller=self.caller,
+                priority=priority, est_s=est_s, select=select, order=order,
+                run_limit_s=run_limit_s, logical_job_id=logical_job_id,
+                allow_offload=allow_offload, vram_gb=vram_gb,
             )
+            outcome = self._run_with_retry(body, deadline_s=deadline_s)
             return Handle(outcome=outcome)
         except DispatcherError as exc:
             return Handle(error=exc)
 
     # ----- internals -----
 
-    def _run_with_retry(
-        self, *, model: Optional[str], skill: Optional[str], task: Task,
-        urgency: str, deadline_s: float, queue: str, role: str,
-        metadata: dict[str, Any],
-    ) -> ChatResult:
+    def _run_with_retry(self, body: dict[str, Any], *, deadline_s: float) -> ChatResult:
         start = time.monotonic()
         while True:
-            remaining = deadline_s - (time.monotonic() - start)
-            if remaining < _MIN_ATTEMPT_TIMEOUT_S:
-                raise DeadlineExceeded(
-                    f"deadline_s={deadline_s} exhausted before a "
-                    "dispatch attempt could complete"
-                )
-
-            body = {
-                "model": model,
-                "skill": skill,
-                "queue": queue,
-                "caller": self.caller,
-                "expected_duration_class": urgency,
-                "timeout_s": remaining,
-                "mode": "sync",
-                "metadata": {"role": role, **metadata},
-                **task_to_submit_fields(task),
-            }
-
+            remaining = _remaining_time(start, deadline_s)
+            body["timeout_s"] = remaining
             try:
                 resp = self._http.post(f"{self.base_url}/v1/submit", json=body)
             except httpx.TransportError as exc:
-                # Never left the client -- always safe to retry.
-                logger.warning("dispatcher unreachable, will retry: %s", exc)
-                sleep_s = min(_CONNECT_RETRY_BACKOFF_S, max(0.0, remaining))
-                if sleep_s <= 0:
-                    raise DeadlineExceeded(
-                        f"dispatcher unreachable and deadline_s={deadline_s} "
-                        f"exhausted: {exc}"
-                    ) from exc
-                time.sleep(sleep_s)
+                time.sleep(_connect_retry_delay(exc, remaining))
                 continue
 
             if resp.status_code == 200:
                 return _result_from_envelope(resp.json())
+            time.sleep(_retry_delay(resp, remaining_s=remaining))
 
-            self._handle_error_response(resp, remaining_s=remaining)
-            # _handle_error_response either raises (non-retryable /
-            # exhausted) or returns a sleep duration for a retryable
-            # one -- fall through the loop otherwise.
 
-    def _handle_error_response(self, resp: httpx.Response, *, remaining_s: float) -> None:
+class AsyncDispatcherClient:
+    """Async HTTP client for khonliang-dispatcher's /v1/submit."""
+
+    def __init__(
+        self,
+        base_url: str,
+        caller: str,
+        *,
+        timeout: float = 30.0,
+    ) -> None:
+        if not base_url or not caller:
+            raise ValueError("base_url and caller required")
+        self.base_url = base_url.rstrip("/")
+        self.caller = caller
+        self._http = httpx.AsyncClient(timeout=timeout)
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    async def __aenter__(self) -> AsyncDispatcherClient:
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        await self.aclose()
+
+    async def run(
+        self,
+        *,
+        model: Optional[str] = None,
+        skill: Optional[str] = None,
+        task: Task,
+        urgency: str = "interactive",
+        deadline_s: float = 60.0,
+        queue: str = "default",
+        role: str = "",
+        metadata: Optional[dict[str, Any]] = None,
+        priority: int | None = None,
+        est_s: float | None = None,
+        select: str | None = None,
+        order: str | None = None,
+        run_limit_s: float | None = None,
+        logical_job_id: str | None = None,
+        allow_offload: bool | None = None,
+        vram_gb: float | None = None,
+    ) -> Handle:
+        """Await a submission and its retries; see ``DispatcherClient.run``."""
         try:
-            envelope = resp.json()
-            error = envelope.get("error", {})
-        except ValueError:
-            error = {}
-        code = error.get("code", "")
-        message = error.get("message", resp.text)
-        details = error.get("details", {})
-
-        if resp.status_code == 400:
-            raise TaskInvalid(message, details=details)
-
-        if resp.status_code == 409:
-            raise Cancelled(message, details=details)
-
-        # Post-dispatch: the engine was actually called (job_id/engine
-        # present) -- never auto-retry, the caller must decide.
-        if "job_id" in details or "engine" in details:
-            raise DeadlineExceeded(message, details=details)
-
-        if code not in _PRE_DISPATCH_RETRYABLE_CODES:
-            # Covers dispatcher.timeout from a pre-dispatch admission
-            # wait (DispatchWaitTimeoutError -- no job_id, but the
-            # caller's own timeout_s already elapsed waiting for an
-            # engine slot or VRAM, so there's no budget left to retry
-            # into) plus any other 4xx/5xx we don't recognize -- be
-            # conservative and surface those rather than silently
-            # retrying an unknown failure mode.
-            raise DeadlineExceeded(message, details=details)
-
-        retry_after_s = details.get("retry_after_s")
-        if retry_after_s is None:
-            # match() determined the mismatch is permanent -- retrying
-            # forever is the exact bug this omission exists to prevent.
-            raise ModelUnavailable(message, details=details)
-
-        # Sleep the full predicted interval (informed retry, per the
-        # milestone doc) rather than a clamped partial wait -- a
-        # partial sleep just burns budget without giving the next
-        # attempt a real shot, so fail fast instead if the hint alone
-        # would exhaust (or nearly exhaust) the remaining deadline.
-        retry_after_s = float(retry_after_s)
-        if retry_after_s <= 0 or remaining_s - retry_after_s < _MIN_ATTEMPT_TIMEOUT_S:
-            raise Busy(
-                f"retryable ({code}) but deadline would be exhausted "
-                f"waiting retry_after_s={retry_after_s}",
-                details=details,
+            body = _submit_body(
+                model=model, skill=skill, task=task, urgency=urgency,
+                queue=queue, role=role, metadata=metadata, caller=self.caller,
+                priority=priority, est_s=est_s, select=select, order=order,
+                run_limit_s=run_limit_s, logical_job_id=logical_job_id,
+                allow_offload=allow_offload, vram_gb=vram_gb,
             )
-        time.sleep(retry_after_s)
+            outcome = await self._run_with_retry(body, deadline_s=deadline_s)
+            return Handle(outcome=outcome)
+        except DispatcherError as exc:
+            return Handle(error=exc)
+
+    async def _run_with_retry(
+        self, body: dict[str, Any], *, deadline_s: float,
+    ) -> ChatResult:
+        start = time.monotonic()
+        while True:
+            remaining = _remaining_time(start, deadline_s)
+            body["timeout_s"] = remaining
+            try:
+                resp = await self._http.post(f"{self.base_url}/v1/submit", json=body)
+            except httpx.TransportError as exc:
+                await asyncio.sleep(_connect_retry_delay(exc, remaining))
+                continue
+
+            if resp.status_code == 200:
+                return _result_from_envelope(resp.json())
+            await asyncio.sleep(_retry_delay(resp, remaining_s=remaining))
+
+
+def _submit_body(
+    *, model: str | None, skill: str | None, task: Task, urgency: str,
+    queue: str, role: str, metadata: dict[str, Any] | None, caller: str,
+    priority: int | None, est_s: float | None, select: str | None,
+    order: str | None, run_limit_s: float | None, logical_job_id: str | None,
+    allow_offload: bool | None, vram_gb: float | None,
+) -> dict[str, Any]:
+    _validate_model_or_skill(model, skill)
+    body = {
+        "model": model,
+        "skill": skill,
+        "queue": queue,
+        "caller": caller,
+        "expected_duration_class": urgency,
+        "timeout_s": None,  # Filled from the caller's remaining budget per attempt.
+        "mode": "sync",
+        "metadata": {"role": role, **(metadata or {})},
+        **task_to_submit_fields(task),
+    }
+    for key, value in (
+        ("priority", priority),
+        ("est_s", est_s),
+        ("select", select),
+        ("order", order),
+        ("run_limit_s", run_limit_s),
+        ("logical_job_id", logical_job_id),
+        ("allow_offload", allow_offload),
+    ):
+        if value is not None:
+            body[key] = value
+    if vram_gb is not None:
+        body["rusage"] = {"vram_gb": vram_gb}
+    return body
+
+
+def _remaining_time(start: float, deadline_s: float) -> float:
+    remaining = deadline_s - (time.monotonic() - start)
+    if remaining < _MIN_ATTEMPT_TIMEOUT_S:
+        raise DeadlineExceeded(
+            f"deadline_s={deadline_s} exhausted before a "
+            "dispatch attempt could complete"
+        )
+    return remaining
+
+
+def _connect_retry_delay(exc: httpx.TransportError, remaining_s: float) -> float:
+    # Never left the client -- always safe to retry.
+    logger.warning("dispatcher unreachable, will retry: %s", exc)
+    return min(_CONNECT_RETRY_BACKOFF_S, remaining_s)
+
+
+def _retry_delay(resp: httpx.Response, *, remaining_s: float) -> float:
+    try:
+        envelope = resp.json()
+        error = envelope.get("error", {})
+    except ValueError:
+        error = {}
+    code = error.get("code", "")
+    message = error.get("message", resp.text)
+    details = error.get("details", {})
+
+    if resp.status_code == 400:
+        raise TaskInvalid(message, details=details)
+
+    if resp.status_code == 409:
+        raise Cancelled(message, details=details)
+
+    if resp.status_code == 408 and code == "dispatcher.timeout" and "stage" in details:
+        raise StageTimeout(message, details=details)
+
+    # Post-dispatch: the engine was actually called (job_id/engine
+    # present) -- never auto-retry, the caller must decide.
+    if "job_id" in details or "engine" in details:
+        raise DeadlineExceeded(message, details=details)
+
+    if code not in _PRE_DISPATCH_RETRYABLE_CODES:
+        # Covers legacy dispatcher.timeout from a pre-dispatch admission
+        # wait (DispatchWaitTimeoutError -- no job_id, but the
+        # caller's own timeout_s already elapsed waiting for an
+        # engine slot or VRAM, so there's no budget left to retry
+        # into) plus any other 4xx/5xx we don't recognize -- be
+        # conservative and surface those rather than silently
+        # retrying an unknown failure mode.
+        raise DeadlineExceeded(message, details=details)
+
+    retry_after_s = details.get("retry_after_s")
+    if retry_after_s is None:
+        # match() determined the mismatch is permanent -- retrying
+        # forever is the exact bug this omission exists to prevent.
+        raise ModelUnavailable(message, details=details)
+
+    # Sleep the full predicted interval (informed retry, per the
+    # milestone doc) rather than a clamped partial wait -- a
+    # partial sleep just burns budget without giving the next
+    # attempt a real shot, so fail fast instead if the hint alone
+    # would exhaust (or nearly exhaust) the remaining deadline.
+    retry_after_s = float(retry_after_s)
+    if retry_after_s <= 0 or remaining_s - retry_after_s < _MIN_ATTEMPT_TIMEOUT_S:
+        raise Busy(
+            f"retryable ({code}) but deadline would be exhausted "
+            f"waiting retry_after_s={retry_after_s}",
+            details=details,
+        )
+    return retry_after_s
 
 
 def _result_from_envelope(envelope: dict[str, Any]) -> ChatResult:

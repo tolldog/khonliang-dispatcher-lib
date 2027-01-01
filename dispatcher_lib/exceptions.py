@@ -35,6 +35,17 @@ class DeadlineExceeded(DispatcherError):
     ``details.get("job_id")`` to tell the two cases apart."""
 
 
+class StageTimeout(DeadlineExceeded):
+    """The dispatcher reported which stage exceeded its wall-clock cap."""
+
+    def __init__(self, message: str, *, details: dict[str, Any]) -> None:
+        super().__init__(message, details=details)
+        self.stage: str = details["stage"]
+        self.stage_elapsed_ms: dict[str, int] = details.get("stage_elapsed_ms", {})
+        self.stage_limit_s: float | None = details.get("stage_limit_s")
+        self.triggered_by: str | None = details.get("triggered_by")
+
+
 class ModelUnavailable(DispatcherError):
     """The dispatcher determined the mismatch is permanent (no engine
     serves this model, or a routing/requirements fence rejected every

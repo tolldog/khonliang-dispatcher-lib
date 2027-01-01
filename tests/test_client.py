@@ -10,16 +10,22 @@ precedent, adapted since here the wire behavior itself is under test).
 
 from __future__ import annotations
 
+import asyncio
+import json
+from types import SimpleNamespace
+
 import httpx
 import pytest
 
 from dispatcher_lib import (
+    AsyncDispatcherClient,
     Busy,
     Cancelled,
     ChatTask,
     DeadlineExceeded,
     DispatcherClient,
     ModelUnavailable,
+    StageTimeout,
     TaskInvalid,
 )
 
@@ -79,6 +85,107 @@ def test_run_success_returns_chat_result() -> None:
     assert captured["json"]["messages"] == [{"role": "user", "content": "hi"}]
     assert captured["json"]["prompt"] is None
     assert captured["json"]["mode"] == "sync"
+
+
+@pytest.fixture(params=[False, True], ids=["sync", "async"])
+def run_submit(request):
+    def run(handler, **fields):
+        args = {
+            "model": "m",
+            "task": ChatTask(messages=[{"role": "user", "content": "hi"}]),
+            **fields,
+        }
+        if not request.param:
+            with _patched_client(handler) as client:
+                return client.run(**args)
+
+        async def submit():
+            async with AsyncDispatcherClient("http://test:8790", "test-caller") as client:
+                await client._http.aclose()
+                client._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+                return await client.run(**args)
+
+        return asyncio.run(submit())
+
+    return run
+
+
+def test_job_fields_reach_dispatcher(run_submit) -> None:
+    fields = {
+        "priority": 0,
+        "est_s": 12.75,
+        "select": "vram_free_gb >= 8",
+        "order": "-vram_free_gb",
+        "run_limit_s": 22.5,
+        "logical_job_id": "review-123",
+        "allow_offload": False,
+        "vram_gb": 8.25,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/v1/submit"
+        body = json.loads(request.content)
+        assert all(body[key] == value for key, value in fields.items() if key != "vram_gb")
+        assert body["allow_offload"] is False
+        assert "vram_gb" not in body
+        assert body["rusage"] == {"vram_gb": 8.25}
+        assert body["queue"] == "batch"
+        return httpx.Response(200, json=_success_envelope())
+
+    assert run_submit(handler, queue="batch", **fields).result().text == "hi"
+
+
+def test_submit_without_job_fields_preserves_wire_bytes(run_submit, monkeypatch) -> None:
+    monkeypatch.setattr("dispatcher_lib.client.time", SimpleNamespace(monotonic=lambda: 0.0))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.content == (
+            b'{"model":"m","skill":null,"queue":"default","caller":"test-caller",'
+            b'"expected_duration_class":"interactive","timeout_s":60.0,"mode":"sync",'
+            b'"metadata":{"role":""},"prompt":null,'
+            b'"messages":[{"role":"user","content":"hi"}],"options":{}}'
+        )
+        return httpx.Response(200, json=_success_envelope())
+
+    assert run_submit(handler).result().text == "hi"
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"stage": "queue", "stage_elapsed_ms": {"queue": 2000}},
+        {
+            "stage": "generation",
+            "stage_elapsed_ms": {"queue": 10, "vram": 15, "load": 30, "generation": 2000},
+            "stage_limit_s": 2.0,
+            "triggered_by": "wall_cap_s",
+            "job_id": "brk_test",
+        },
+        {"triggered_by": "timeout_s"},
+    ],
+    ids=["queue", "generation", "legacy"],
+)
+def test_dispatcher_timeout_type_and_details(run_submit, details) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            408,
+            json={"error": {"code": "dispatcher.timeout", "message": "expired", "details": details}},
+        )
+
+    handle = run_submit(handler)
+    with pytest.raises(DeadlineExceeded, match="expired") as caught:
+        handle.result()
+
+    error = caught.value
+    if "stage" not in details:
+        assert type(error) is DeadlineExceeded
+    else:
+        assert isinstance(error, StageTimeout)
+        assert error.stage == details["stage"]
+        assert error.stage_elapsed_ms == details["stage_elapsed_ms"]
+        assert error.stage_limit_s == details.get("stage_limit_s")
+        assert error.triggered_by == details.get("triggered_by")
 
 
 def test_task_invalid_raises_immediately_no_retry() -> None:
