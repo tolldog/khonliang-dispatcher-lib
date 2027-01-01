@@ -1,6 +1,6 @@
 """khonliang-dispatcher-lib: client shim for khonliang-dispatcher.
 
-v0 (blocking-only)::
+Synchronous usage::
 
     from dispatcher_lib import DispatcherClient, ChatTask
 
@@ -19,21 +19,23 @@ failure modes ``result()`` can raise.
 
 from __future__ import annotations
 
-from dispatcher_lib.client import ChatResult, DispatcherClient, Handle
+from dispatcher_lib.client import AsyncDispatcherClient, ChatResult, DispatcherClient, Handle
 from dispatcher_lib.exceptions import (
     Busy,
     Cancelled,
     DeadlineExceeded,
     DispatcherError,
     ModelUnavailable,
+    StageTimeout,
     TaskInvalid,
 )
 from dispatcher_lib.tasks import ChatTask, PromptTask, Task
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "DispatcherClient",
+    "AsyncDispatcherClient",
     "Handle",
     "ChatResult",
     "ChatTask",
@@ -42,6 +44,7 @@ __all__ = [
     "DispatcherError",
     "Busy",
     "DeadlineExceeded",
+    "StageTimeout",
     "ModelUnavailable",
     "TaskInvalid",
     "Cancelled",
